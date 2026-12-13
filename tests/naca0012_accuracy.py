@@ -680,9 +680,10 @@ def render_report(result: dict) -> str:
         "- **CL** was compared with Ladson at matched Reynolds number and Mach number on the 120-grit table. "
         f"The section is symmetric at 0°. Through 6° the relative lift error runs from {_pct(min(rels))} to {_pct(max(rels))}. "
         "It is a real disagreement. "
-        "The inviscid thick-section circulation is still above the measured slope, and the "
-        "boundary-layer coupling removes only the part of that difference that a closed-body "
-        "transpiration integral can see."
+        "The inviscid thick-section circulation is still above the measured slope. "
+        "The wake source sheet carries the net displacement flux the vortex boundary "
+        "condition cannot shed. That mass changes the circulation only by the sheet's "
+        "induced velocity, which is a small fraction of the gap that remains."
     )
     add(
         "- **Cp** was compared with the digitised Gregory upper-surface distributions at Re = 2.88×10⁶. "
@@ -700,7 +701,7 @@ def render_report(result: dict) -> str:
     add("")
     add("## Remaining limitations")
     add("")
-    add("- The inviscid vortex-panel circulation of this thick section is still steeper than the Ladson and McCroskey slopes. Coupling puts the contour integral of the outward transpiration into that vortex system, so the circulation can change. The length-weighted mean of the transpiration is removed because a closed contour has no wake sheet in the panel system. A displacement body and a wake source were measured separately and were not kept: they did not improve lift without spoiling drag.")
+    add("- The inviscid vortex-panel circulation of this thick section is still steeper than the Ladson and McCroskey slopes. The vortex sheet is given the zero-mean transpiration. The removed net flux is emitted by a source sheet on the one-chord wake, together with that wake's change in displacement flux. The sheet starts 0.02 chord downstream of the trailing edge, the same offset the wake edge-speed sample uses, so the first source panel is not on the trailing-edge collocation. The complex source potential is not a boundary value: its branch cut runs back through the airfoil. The sheet's velocity is what the panel system sees. Its strength is the mass balance, not a factor fitted to Ladson. The induced velocity is too small to remove the remaining lift bias. A later pass that leaves an already settled boundary layer is rejected and the settled pass is kept.")
     add("- There is no stall model. The upper-surface turbulent march on this mesh stays attached through the angles where the Ladson lift is still rising, and at 18° the calculated CL is still far above the stalled measurement. A separated shear layer is marched only after a resolved station reaches H = 2.8 or the skin friction collapses. On this 120-panel mesh that happens at the trailing edge, too late to unload the suction peak.")
     add(
         "- "
@@ -713,7 +714,7 @@ def render_report(result: dict) -> str:
     )
     add("- Michel transition is not a grit trip at 5% chord. A tripped-drag comparison would mix two boundary layers.")
     add("- Gregory Cp and Abbott CD were digitised from plots. NASA marks both files as only approximate. Differences smaller than a few hundredths in Cp, or a few ten-thousandths in CD, should not be read as a measured improvement.")
-    add("- One mesh is reported: 120 cosine panels. A finer or coarser mesh will move Cp at the leading edge and can move the separation flag. This is not a grid-converged study.")
+    add("- One mesh is reported in the tables above: 120 cosine panels. Pressure drag on this contour still follows the inviscid quadrature residue, which falls off slowly as the panel count rises and is not a converged form drag. Skin friction and the Squire–Young defect move much less. The defect is not the published CD. A finer or coarser mesh will also move Cp at the leading edge and can move the separation flag.")
     add("- The 85–95% accuracy target in the root README is not what this comparison measured.")
     add("")
     add("## Reproduce")

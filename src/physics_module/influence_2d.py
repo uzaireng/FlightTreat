@@ -106,6 +106,24 @@ def unit_source_velocity(
     return _to_global(u_local, w_local, tangent)
 
 
+def unit_source_potential(
+    points: np.ndarray,
+    nodes: np.ndarray,
+    tangent: np.ndarray,
+    length: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Velocity potential and streamfunction of a unit source panel.
+
+    The velocity kernels fix the sign. With ``u = ∂ψ/∂y`` and ``v = -∂ψ/∂x``,
+    the source streamfunction is minus the vortex potential. Branch cuts lie
+    on the panel. The derivative check is the unit test, not this comment.
+    """
+
+    phi_vortex, psi_vortex = unit_vortex_potential(points, nodes, tangent, length)
+    # φ is not used by the wake coupling. ψ is checked against the source velocity.
+    return psi_vortex, -phi_vortex
+
+
 def unit_vortex_potential(
     points: np.ndarray,
     nodes: np.ndarray,

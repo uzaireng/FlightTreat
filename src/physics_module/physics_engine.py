@@ -8,7 +8,7 @@ from math_module.math_skeleton import MeshOutput
 from math_module.panel_2d import build_panel_metrics_2d
 
 from .boundary_layer_1d import laminar_drag_is_unsupported, march_ibl
-from .wake_1d import march_viscous_wake
+from .wake_1d import displacement_wake_sheet, march_viscous_wake
 from .field_reconstruction import evaluate_farfield_with_freestream
 from .forces_and_moments import integrate_loads
 from .physics_skeleton import (
@@ -37,6 +37,27 @@ def _copy_block(block):
             copied[key] = np.array(value, copy=True)
         else:
             copied[key] = value
+    return copied
+
+
+def _copy_inviscid(solution: InviscidSolution) -> InviscidSolution:
+    copied = {}
+    for key, value in solution.items():
+        copied[key] = np.array(value, copy=True) if isinstance(value, np.ndarray) else value
+    return copied  # type: ignore[return-value]
+
+
+def _copy_ibl(ibl: IBLSolution) -> IBLSolution:
+    copied = {}
+    for key, value in ibl.items():
+        copied[key] = np.array(value, copy=True) if isinstance(value, np.ndarray) else value
+    return copied  # type: ignore[return-value]
+
+
+def _copy_wake_record(record: dict) -> dict:
+    copied = {}
+    for key, value in record.items():
+        copied[key] = np.array(value, copy=True) if isinstance(value, np.ndarray) else value
     return copied
 
 
@@ -287,7 +308,8 @@ class PhysicsEngine:
         ibl_mesh = mesh["ibl_1d"]
         assert panel is not None and grid is not None and ibl_mesh is not None
         chord = float(panel["chord"])
-        transpiration = np.zeros(panel["length"].shape, dtype=np.float64)
+        length = np.asarray(panel["length"], dtype=np.float64)
+        transpiration = np.zeros(length.shape, dtype=np.float64)
         inviscid: InviscidSolution | None = None
         ibl: IBLSolution | None = None
         previous: IBLSolution | None = None
@@ -296,7 +318,21 @@ class PhysicsEngine:
         iterations = 0
         limit = int(chosen["max_vic_iterations"]) if regime == "viscous_inviscid" else 1
         influence_panel = panel if beta == 1.0 else None
+        wake_nodes: np.ndarray | None = None
+        wake_sigma: np.ndarray | None = None
+        published_wake: dict | None = None
+        published_sheet: dict | None = None
+        coupling_reset = False
+        limited_panels = 0
+        settled: dict | None = None
+        # Same guard the wall transpiration already uses. A gradient past
+        # this is an unresolved panel spike, not a boundary-layer velocity.
+        transpiration_limit = 0.05
+        solved_wake_nodes: np.ndarray | None = None
+        solved_wake_sigma: np.ndarray | None = None
         for iterations in range(1, limit + 1):
+            solved_wake_nodes = None if wake_nodes is None else np.array(wake_nodes, copy=True)
+            solved_wake_sigma = None if wake_sigma is None else np.array(wake_sigma, copy=True)
             inviscid, ue_upper, ue_lower = solve_2d(
                 panel,
                 alpha,
@@ -305,6 +341,8 @@ class PhysicsEngine:
                 bool(chosen["kutta"]),
                 beta=beta,
                 ibl=ibl_mesh if regime == "viscous_inviscid" else None,
+                wake_nodes=wake_nodes,
+                wake_sigma=wake_sigma,
             )
             gamma_now = inviscid["gamma"]
             cp_now = inviscid["cp_inviscid"]
@@ -314,7 +352,7 @@ class PhysicsEngine:
                 inviscid, ue_upper, ue_lower = solve_2d(
                     panel,
                     alpha,
-                    np.zeros(panel["length"].shape, dtype=np.float64),
+                    np.zeros(length.shape, dtype=np.float64),
                     chosen["panel_model_2d"],
                     bool(chosen["kutta"]),
                     beta=beta,
@@ -322,8 +360,12 @@ class PhysicsEngine:
                 )
                 warnings.append(
                     "Viscous transpiration limited after a non-physical vortex spike; "
-                    "surface pressure was reset to the inviscid field."
+                    "surface pressure was reset to the inviscid field. "
+                    "The wake source sheet was removed with it."
                 )
+                coupling_reset = True
+                wake_nodes = None
+                wake_sigma = None
                 converged = False
                 break
             if beta != 1.0 and influence_panel is None:
@@ -356,18 +398,110 @@ class PhysicsEngine:
             # quarter-step let the displacement residual fall while most of
             # the blowing was still waiting. This rate reaches the fixed
             # point inside the iteration cap on the attached cases and on
-            # the fine cruise mesh.
+            # the fine cruise mesh. The wake sheet is under-relaxed at the
+            # same rate so its mass follows the blowing instead of jumping
+            # ahead of it.
             applied = np.array(transpiration, copy=True)
             wall_now = np.asarray(wall, dtype=np.float64)
+            limited_panels = int(np.count_nonzero(np.abs(wall_now) >= transpiration_limit - 1.0e-15))
             # δ* can settle while the under-relaxed blowing is still far
             # from the value the boundary layer just requested. Both have
             # to settle. The blowing gap is a velocity, so its tolerance
-            # is not the displacement tolerance.
+            # is not the displacement tolerance. The wake flux gap is a
+            # volume flux: it uses the displacement tolerance times chord.
             blowing_gap = float(np.max(np.abs(wall_now - applied))) if wall_now.size else 0.0
             transpiration = 0.35 * wall_now + 0.65 * applied
+            field_panel = panel if influence_panel is None else influence_panel
+            assert gamma_now is not None
+            wake = march_viscous_wake(
+                ibl_mesh,
+                ibl,
+                field_panel,
+                gamma_now,
+                chord,
+                flow["reynolds"],
+                alpha,
+                beta=beta,
+                sigma=inviscid["sigma"],
+            )
+            origin = 0.5 * (
+                np.asarray(ibl_mesh["xy_upper"], dtype=np.float64)[-1]
+                + np.asarray(ibl_mesh["xy_lower"], dtype=np.float64)[-1]
+            )
+            sheet = displacement_wake_sheet(
+                origin,
+                alpha,
+                np.asarray(wake["s"], dtype=np.float64),
+                np.asarray(wake["ue"], dtype=np.float64),
+                np.asarray(wake["delta_star"], dtype=np.float64),
+                float(np.sum(transpiration * length)),
+                separated=bool(wake["separated"]),
+            )
+            if wake_sigma is None or wake_nodes is None or np.asarray(wake_sigma).size == 0:
+                applied_flux = 0.0
+            else:
+                sheet_gaps = np.linalg.norm(np.diff(np.asarray(wake_nodes), axis=0), axis=1)
+                applied_flux = float(np.sum(np.asarray(wake_sigma) * sheet_gaps))
+            flux_gap = abs(float(sheet["mass_flux"]) - applied_flux)
+            target_sigma = np.asarray(sheet["sigma"], dtype=np.float64)
+            if wake_sigma is not None and wake_sigma.shape == target_sigma.shape:
+                wake_sigma = 0.35 * target_sigma + 0.65 * wake_sigma
+            else:
+                wake_sigma = target_sigma
+            wake_nodes = np.asarray(sheet["nodes"], dtype=np.float64)
+            published_wake = wake
+            published_sheet = sheet
             residual = _delta_residual(ibl, previous, chord)
             previous = ibl
-            converged = residual < float(chosen["vic_tolerance"]) and blowing_gap < 0.008
+            # A settled boundary layer can still have a lagged wake sheet.
+            # Keep iterating so the sheet catches up. If a later pass leaves
+            # that settled layer — the lower-surface bubble does this — put
+            # the settled pass back. That rejection is reported. It is not
+            # a claim that the later pass converged.
+            layer_settled = residual < float(chosen["vic_tolerance"]) and blowing_gap < 0.008
+            flux_settled = flux_gap < float(chosen["vic_tolerance"]) * chord
+            if (
+                settled is not None
+                and residual > 5.0 * float(settled["residual"])
+                and float(settled["residual"]) < float(chosen["vic_tolerance"])
+            ):
+                rose_to = float(residual)
+                inviscid = settled["inviscid"]
+                ibl = settled["ibl"]
+                previous = ibl
+                published_wake = settled["wake"]
+                published_sheet = settled["sheet"]
+                residual = float(settled["residual"])
+                limited_panels = int(settled["limited_panels"])
+                iterations = int(settled["iterations"])
+                solved_wake_nodes = settled["solved_nodes"]
+                solved_wake_sigma = settled["solved_sigma"]
+                warnings.append(
+                    "A later viscous-inviscid pass left the settled boundary layer "
+                    f"(residual rose from {residual:.3e} to {rose_to:.3e}). "
+                    "That pass was rejected. "
+                    f"The wake sheet still lagged the body flux by {float(settled['flux_gap']):.3e}."
+                )
+                converged = True
+                break
+            if layer_settled:
+                settled = {
+                    "inviscid": _copy_inviscid(inviscid),
+                    "ibl": _copy_ibl(ibl),
+                    "wake": _copy_wake_record(wake),
+                    "sheet": _copy_wake_record(sheet),
+                    "residual": float(residual),
+                    "limited_panels": int(limited_panels),
+                    "iterations": int(iterations),
+                    "flux_gap": float(flux_gap),
+                    "solved_nodes": (
+                        None if solved_wake_nodes is None else np.array(solved_wake_nodes, copy=True)
+                    ),
+                    "solved_sigma": (
+                        None if solved_wake_sigma is None else np.array(solved_wake_sigma, copy=True)
+                    ),
+                }
+            converged = layer_settled and flux_settled
             if converged:
                 break
         if inviscid is None:
@@ -392,11 +526,17 @@ class PhysicsEngine:
                 f"Viscous-inviscid iteration stopped at vic_iterations={iterations} "
                 f"with residual={residual:.3e}."
             )
+        if limited_panels > 0:
+            warnings.append(
+                "Transpiration was limited to ±0.05 freestream velocities on "
+                f"{limited_panels} panels. The limit is the unresolved-gradient "
+                "guard. Values that reach it are not a boundary-layer measurement."
+            )
         field_panel = panel if influence_panel is None else influence_panel
         gamma = inviscid["gamma"]
         assert gamma is not None
-        if ibl is not None:
-            wake = march_viscous_wake(
+        if ibl is not None and coupling_reset:
+            published_wake = march_viscous_wake(
                 ibl_mesh,
                 ibl,
                 field_panel,
@@ -407,17 +547,55 @@ class PhysicsEngine:
                 beta=beta,
                 sigma=inviscid["sigma"],
             )
+            published_sheet = displacement_wake_sheet(
+                np.zeros(2, dtype=np.float64),
+                alpha,
+                np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.float64),
+                0.0,
+                separated=True,
+            )
+        if ibl is not None:
+            wake = published_wake
+            sheet = published_sheet
+            if wake is None or sheet is None:
+                raise PhysicsEngineError("Viscous solve did not build a wake sheet.")
             ibl["wake_s"] = wake["s"]  # type: ignore[index]
             ibl["wake_theta"] = wake["theta"]  # type: ignore[index]
             ibl["wake_delta_star"] = wake["delta_star"]  # type: ignore[index]
             ibl["wake_shape_h"] = wake["shape_h"]  # type: ignore[index]
             ibl["wake_ue"] = wake["ue"]  # type: ignore[index]
             ibl["cd_momentum"] = float(wake["cd_momentum"])  # type: ignore[index]
-            # The defect is not copied into loads["cd"]. On the attached
-            # NACA 0012 range it lies below the surface integral, and that
-            # gap grows with lift, so replacing the integral is not a
-            # general improvement. A separated wall layer is a worse
-            # initial state for this direct wake.
+            ibl["wake_sigma"] = np.ascontiguousarray(sheet["sigma"], dtype=np.float64)  # type: ignore[index]
+            ibl["wake_sheet_s"] = np.ascontiguousarray(sheet["s"], dtype=np.float64)  # type: ignore[index]
+            ibl["displacement_flux"] = float(sheet["body_flux"])  # type: ignore[index]
+            ibl["wake_mass_flux"] = float(sheet["mass_flux"])  # type: ignore[index]
+            ibl["wake_growth_withheld"] = bool(sheet["growth_withheld"])  # type: ignore[index]
+            # The defect is not copied into loads["cd"]. It is the far-wake
+            # momentum integral and already contains skin friction, so adding
+            # it to the surface force would count that friction twice.
+            # A separated wall layer is a worse initial state for this direct wake.
+            if bool(sheet["growth_withheld"]) and not coupling_reset:
+                warnings.append(
+                    "Wake displacement growth was withheld: the march separated "
+                    "or its displacement flux was not finite. The source sheet "
+                    "still carries the body displacement flux. Source density "
+                    "was not clipped."
+                )
+            if (
+                not bool(wake["usable"])
+                and np.isfinite(float(wake["cd_momentum"]))
+                and not coupling_reset
+            ):
+                warnings.append(
+                    "Wake momentum drag left its validity range "
+                    "(separated march, shape factor outside 1.01 to 2.4, "
+                    "or edge speed outside 0.55 to 1.35 of freestream). "
+                    "cd_momentum is retained as a diagnostic and is not the published CD."
+                )
+        field_nodes = None if solved_wake_nodes is None or coupling_reset else solved_wake_nodes
+        field_sigma = None if solved_wake_sigma is None or coupling_reset else solved_wake_sigma
         field = evaluate_farfield_with_freestream(
             field_panel,
             gamma,
@@ -425,6 +603,8 @@ class PhysicsEngine:
             alpha,
             beta=beta,
             sigma=inviscid["sigma"],
+            wake_nodes=field_nodes,
+            wake_sigma=field_sigma,
         )
         loads = integrate_loads(mesh, inviscid, ibl, alpha, compressibility)
         return {

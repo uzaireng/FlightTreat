@@ -121,6 +121,12 @@ class IBLSolution(TypedDict):
     edge. ``cd_momentum`` is the Squire–Young value at the last wake
     station. It is not the published drag coefficient.
 
+    ``wake_sigma`` is the source density on that same wake. Its integral
+    ``wake_mass_flux`` equals ``displacement_flux`` (the net body
+    transpiration removed from the vortex condition) plus the marched
+    change in ``Ue δ*``. ``wake_growth_withheld`` means that change was
+    not applied because the march left its validity range.
+
     ``separation_s_*`` is an unrecovered separation. ``bubble_s_*`` is a
     laminar-separation onset whether or not the free shear layer
     reattached. ``reattachment_s_*`` is that reattachment, or NaN.
@@ -157,6 +163,11 @@ class IBLSolution(TypedDict):
     wake_shape_h: np.ndarray
     wake_ue: np.ndarray
     cd_momentum: float
+    wake_sigma: np.ndarray
+    wake_sheet_s: np.ndarray
+    displacement_flux: float
+    wake_mass_flux: float
+    wake_growth_withheld: bool
 
 
 class SurfaceLoads(TypedDict):
@@ -410,6 +421,20 @@ def _check_ibl(ibl: IBLSolution) -> None:
         scale = np.maximum(np.abs(predicted), 1e-12)
         if np.any(np.abs(wake_delta - predicted) > 1e-8 * scale):
             raise ValueError("wake_delta_star must equal wake_shape_h * wake_theta.")
+    wake_sigma = np.asarray(ibl["wake_sigma"])
+    wake_sheet_s = np.asarray(ibl["wake_sheet_s"])
+    n_sigma = int(wake_sigma.shape[0])
+    _f64("wake_sigma", wake_sigma, (n_sigma,))
+    if n_sigma == 0:
+        _f64("wake_sheet_s", wake_sheet_s, (0,))
+    else:
+        _f64("wake_sheet_s", wake_sheet_s, (n_sigma + 1,))
+    for name in ("displacement_flux", "wake_mass_flux"):
+        flux = float(ibl[name])  # type: ignore[literal-required]
+        if not np.isfinite(flux):
+            raise ValueError(f"{name} must be finite.")
+    if not isinstance(ibl["wake_growth_withheld"], (bool, np.bool_)):
+        raise ValueError("wake_growth_withheld must be bool.")
 
 
 def _check_loads(loads: SurfaceLoads, mode: Literal["2D", "3D"]) -> None:

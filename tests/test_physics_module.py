@@ -29,10 +29,15 @@ from physics_module.boundary_layer_1d import (  # noqa: E402
     last_resolved_index,
 )
 from physics_module.drela_equilibrium import march_interval, turbulent_skin_friction  # noqa: E402
-from physics_module.wake_1d import merge_trailing_edge, momentum_drag_is_usable, squire_young  # noqa: E402
+from physics_module.wake_1d import (  # noqa: E402
+    displacement_wake_sheet,
+    merge_trailing_edge,
+    momentum_drag_is_usable,
+    squire_young,
+)
 from physics_module.forces_and_moments import _reference_area_3d, integrate_loads  # noqa: E402
-from physics_module.influence_2d import unit_vortex_velocity  # noqa: E402
-from physics_module.solver_2d import solve_2d  # noqa: E402
+from physics_module.influence_2d import unit_source_potential, unit_source_velocity, unit_vortex_velocity  # noqa: E402
+from physics_module.solver_2d import solve_2d, trailing_edge_panels  # noqa: E402
 from physics_module.solver_3d import _trailing_panels  # noqa: E402
 from physics_module.physics_skeleton import validate_physics_output  # noqa: E402
 from shared.pipeline_runner import run_physics_module_sample  # noqa: E402
@@ -988,6 +993,140 @@ def test_transpiration_changes_circulation() -> None:
             )
 
 
+def test_wake_sheet_conserves_mass_and_keeps_kutta() -> None:
+    """The wake sheet emits the body flux plus the marched change in Ue δ*.
+
+    Kutta stays γ_upper + γ_lower = 0. The complex source potential is not
+    the boundary value: it jumps between the two sides of the leading edge.
+    The velocity coupling has to keep the vortex sheet finite.
+    """
+
+    stations = np.linspace(0.0, 1.0, 5)
+    edge = np.array([1.0, 1.0, 1.0, 1.0, 1.0])
+    delta = np.array([0.020, 0.018, 0.016, 0.014, 0.012])
+    sheet = displacement_wake_sheet(
+        np.array([1.0, 0.0]),
+        0.0,
+        stations,
+        edge,
+        delta,
+        0.020,
+        separated=False,
+    )
+    growth = float(delta[-1] * edge[-1] - delta[0] * edge[0])
+    _assert(abs(float(sheet["growth_flux"]) - growth) < 1.0e-12, sheet["growth_flux"])
+    _assert(abs(float(sheet["mass_flux"]) - (0.020 + growth)) < 1.0e-12, sheet["mass_flux"])
+    _assert(not bool(sheet["growth_withheld"]), "a finite wake growth was withheld")
+    withheld = displacement_wake_sheet(
+        np.array([1.0, 0.0]), 0.0, stations, edge, delta, 0.020, separated=True
+    )
+    _assert(bool(withheld["growth_withheld"]), "a separated march supplied a growth term")
+    _assert(abs(float(withheld["mass_flux"]) - 0.020) < 1.0e-12, withheld["mass_flux"])
+
+    nodes = np.array([[0.0, 0.0], [1.0, 0.0]])
+    tangent = np.array([[1.0, 0.0]])
+    length = np.array([1.0])
+    upper = np.array([[-0.2, 0.01]])
+    lower = np.array([[-0.2, -0.01]])
+    _phi_u, psi_u = unit_source_potential(upper, nodes, tangent, length)
+    _phi_l, psi_l = unit_source_potential(lower, nodes, tangent, length)
+    _assert(float(psi_u[0, 0] * psi_l[0, 0]) < 0.0, "source potential did not change sign across its upstream cut")
+    vel_u, _vel = unit_source_velocity(upper, nodes, tangent, length)
+    vel_l, _vel_l = unit_source_velocity(lower, nodes, tangent, length)
+    _assert(np.isfinite(vel_u).all() and np.isfinite(vel_l).all(), "source velocity is not finite off the sheet")
+
+    mesh = _mesh(
+        {"type": "naca", "mode": "2D", "code": "0012", "chord": 1.0, "num_points": 161},
+        {"n_panels": 80, "n_x": 8, "n_y": 8, "clustering": "cosine"},
+    )
+    panel = mesh["panel_2d"]
+    assert panel is not None
+    alpha = float(np.deg2rad(4.0))
+    solid, _, _ = solve_2d(panel, alpha, None, "vortex", True)
+    blown = solve_2d(
+        panel,
+        alpha,
+        None,
+        "vortex",
+        True,
+        wake_nodes=np.asarray(sheet["nodes"]),
+        wake_sigma=np.asarray(sheet["sigma"]),
+    )[0]
+    count = int(panel["length"].shape[0])
+    upper_te, lower_te = trailing_edge_panels(int(panel["te_index"]), count)
+    gamma = np.asarray(blown["gamma"])
+    _assert(abs(float(gamma[upper_te] + gamma[lower_te])) < 1.0e-8, "Kutta pair did not sum to zero")
+    _assert(float(np.max(np.abs(gamma))) < 5.0, f"wake sheet spiked gamma to {np.max(np.abs(gamma))}")
+    solid_gamma = float(np.sum(np.asarray(solid["gamma"]) * panel["length"]))
+    wake_gamma = float(np.sum(gamma * panel["length"]))
+    _assert(abs(wake_gamma - solid_gamma) < 0.05, f"wake circulation moved by {wake_gamma - solid_gamma}")
+
+
+def test_viscous_drag_is_pressure_plus_friction() -> None:
+    """Published CD is the surface integral. The wake defect is a separate number."""
+
+    mesh = _mesh(
+        {"type": "naca", "mode": "2D", "code": "0012", "chord": 1.0, "num_points": 161},
+        {"n_panels": 80, "n_x": 8, "n_y": 8, "clustering": "cosine"},
+    )
+    flow = {"alpha_deg": 4.0, "reynolds": 6.0e6, "mach": 0.0, "v_inf": 1.0, "rho": 1.225}
+    solved = PhysicsEngine().solve_from_mesh(
+        mesh, flow, {"regime": "viscous_inviscid", "prandtl_glauert": False}
+    )
+    loads = solved["loads"]
+    ibl = solved["ibl"]
+    assert ibl is not None
+    _assert(solved["converged"], f"wake coupling did not converge, residual={solved['residual']:.3e}")
+    surface = float(loads["cd_pressure"] + loads["cd_friction"])
+    _assert(abs(float(loads["cd"]) - surface) < 1.0e-12, "published drag left pressure plus friction")
+    _assert(np.isfinite(float(ibl["cd_momentum"])), "wake defect is not finite")
+    _assert(
+        abs(float(ibl["cd_momentum"]) - float(loads["cd"])) > 1.0e-5,
+        "wake defect replaced published drag",
+    )
+    gaps = np.diff(np.asarray(ibl["wake_sheet_s"]))
+    sigma = np.asarray(ibl["wake_sigma"])
+    if sigma.size:
+        _assert(abs(float(np.sum(sigma * gaps)) - float(ibl["wake_mass_flux"])) < 1.0e-9, "stored wake mass left the sheet")
+    panel = mesh["panel_2d"]
+    assert panel is not None
+    first, second = trailing_edge_panels(int(panel["te_index"]), int(panel["length"].shape[0]))
+    gamma = np.asarray(solved["inviscid"]["gamma"])
+    _assert(abs(float(gamma[first] + gamma[second])) < 1.0e-8, "coupled Kutta pair did not sum to zero")
+    _assert(float(np.max(np.abs(gamma))) < 8.0, "coupled vortex sheet spiked")
+
+
+def test_pressure_drag_mesh_trend_is_finite() -> None:
+    """Pressure drag is finite at 64 and 120 panels and is not declared converged.
+
+    The inviscid quadrature residue still dominates the pressure integral.
+    This test locks that both meshes converge and that skin friction, which
+    is the stable part, stays within 25 percent. It does not treat the two
+    pressure drags as equal.
+    """
+
+    flow = {"alpha_deg": 0.0, "reynolds": 6.0e6, "mach": 0.0, "v_inf": 1.0, "rho": 1.225}
+    drags = []
+    frictions = []
+    for panels in (64, 120):
+        mesh = _mesh(
+            {"type": "naca", "mode": "2D", "code": "0012", "chord": 1.0, "num_points": 161},
+            {"n_panels": panels, "n_x": 8, "n_y": 8, "clustering": "cosine"},
+        )
+        solved = PhysicsEngine().solve_from_mesh(
+            mesh, flow, {"regime": "viscous_inviscid", "prandtl_glauert": False}
+        )
+        _assert(solved["converged"], f"{panels} panels did not converge")
+        loads = solved["loads"]
+        _assert(np.isfinite(loads["cd_pressure"]) and np.isfinite(loads["cd_friction"]), panels)
+        _assert(abs(float(loads["cd"]) - float(loads["cd_pressure"] + loads["cd_friction"])) < 1.0e-12, panels)
+        drags.append(float(loads["cd_pressure"]))
+        frictions.append(float(loads["cd_friction"]))
+    _assert(frictions[0] > 0.004 and frictions[1] > 0.004, frictions)
+    _assert(abs(frictions[0] - frictions[1]) / frictions[0] < 0.25, frictions)
+    _assert(drags[0] > drags[1] > 0.0, f"pressure-drag residue did not fall with panel count: {drags}")
+
+
 def test_physics_module_samples() -> None:
     bad = run_physics_module_sample("bad_te_index")
     _assert(bad["error_type"] == "InvalidFlowConditionError", bad["error_type"] or "no error")
@@ -1022,5 +1161,8 @@ if __name__ == "__main__":
     test_marginal_rebound_does_not_revoke_laminar_separation()
     test_fine_cruise_coupling_converges_without_separation_chatter()
     test_transpiration_changes_circulation()
+    test_wake_sheet_conserves_mass_and_keeps_kutta()
+    test_viscous_drag_is_pressure_plus_friction()
+    test_pressure_drag_mesh_trend_is_finite()
     test_physics_module_samples()
     print("physics tests passed")

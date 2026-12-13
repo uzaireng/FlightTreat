@@ -393,11 +393,20 @@ Cf stays 0. Reversed-flow wall shear is not resolved. H = δ*/θ. A step that wo
 v_n = d(Ue δ*) / ds
 ```
 
-along each side, then scatter back onto the nearest surface panels with a vectorized bin of station arc length against `panel_2d["arc_length"]`. `viscous_coupling == "displacement"` is accepted as a literal but the implementation uses transpiration and rejects `"displacement"` with `InvalidFlowConditionError`. A displacement body was measured and was not kept. Do not silently alias the two.
+along each side, then scatter onto the nearest surface panels. Values outside ±0.05 freestream are limited; that limit is an unresolved-gradient guard and is reported when it is active. The vortex Dirichlet system is given the zero-mean part of this velocity. The removed integral `∮ v_n ds` is the trailing-edge displacement flux. `viscous_coupling == "displacement"` is accepted as a literal but the implementation uses transpiration and rejects `"displacement"` with `InvalidFlowConditionError`. Do not silently alias the two.
 
 **Wake continuation**
 
-After the wall march, both sides and a stagnant trailing-edge gap are joined. The displacement flux `Ue δ*` is continuous, and the gap is part of that flux. The momentum defect `Ue² θ` is continuous, and the gap is not part of it because `u = 0` does not contribute to θ. The edge speed at the join is the last resolved station on each side. The wake then marches the same equilibrium two-equation system with `Cf = 0` and the dissipation doubled, on the panel-field speed along the freestream ray, for one chord. Squire–Young at the last station is `cd_momentum`. It is stored on `IBLSolution` and is not the published `cd`. The published drag remains the surface pressure integral plus skin friction.
+After the wall march, both sides and a stagnant trailing-edge gap are joined. The displacement flux `Ue δ*` is continuous, and the gap is part of that flux. The momentum defect `Ue² θ` is continuous, and the gap is not part of it because `u = 0` does not contribute to θ. The edge speed at the join is the last resolved station on each side. The wake then marches the same equilibrium two-equation system with `Cf = 0` and the dissipation doubled, on the body-panel field along the freestream ray, for one chord. Squire–Young at the last station is `cd_momentum`. It is stored on `IBLSolution` and is not the published `cd`.
+
+The same wake carries a source sheet. With the body condition shedding no net mass, the sheet emits the removed body flux plus the marched change in `Ue δ*`:
+
+```text
+F(s) = Q_body * (s / s_end) + (q(s) - q(0))
+∫ σ ds = Q_body + q(s_end) - q(0)
+```
+
+`Q_body` is `∮ v_n ds` after the ±0.05 limit and after the 0.35 relaxation. `q = Ue δ*` on the wake. A separated or non-finite march does not supply `q(s) - q(0)`; the body flux is still placed and `wake_growth_withheld` is set. Source density is not clipped. The sheet geometry starts `0.02` chord downstream of the trailing edge, the same offset the edge-speed sample already uses, so the first source panel is not sitting on the trailing-edge collocation. The flux is unchanged. The sheet velocity, not its complex potential, enters the Dirichlet system. Published drag remains the surface pressure integral plus skin friction.
 
 ### 5.4 Prandtl–Glauert
 

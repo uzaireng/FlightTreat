@@ -116,7 +116,7 @@ def _normal_matrix(normal: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarr
     return normal[:, 0:1] * u + normal[:, 1:2] * v
 
 
-def _blowing_streamfunction(wall_normal: np.ndarray, length: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _blowing_streamfunction(wall_normal: np.ndarray, length: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
     """Dirichlet data for a prescribed outward transpiration.
 
     Along the panel contour the velocity kernels satisfy ``dψ/ds = v_n``
@@ -125,19 +125,56 @@ def _blowing_streamfunction(wall_normal: np.ndarray, length: np.ndarray) -> tupl
     constant-ψ right-hand side is not a streamfunction and excites the
     near-null mode of the constant-vortex matrix.
 
-    A closed contour has a single-valued streamfunction only when the net
-    volume flux is zero. This solver has no wake sheet to absorb
-    ``∮ v_n ds``, so the length-weighted mean is removed. The
-    differential blowing, which is what changes the circulation, is kept.
-    The returned increment is ``∫ v_n ds`` up to each collocation point.
+    A vortex sheet is solenoidal, so a closed contour admits a
+    single-valued streamfunction only when the net volume flux is zero.
+    The length-weighted mean is removed from the vortex boundary
+    condition. That mean, ``∮ v_n ds``, is the trailing-edge displacement
+    flux. It is not discarded: the wake source sheet carries it. The
+    differential blowing, which changes the circulation even without a
+    wake, is kept. The returned increment is ``∫ v_n ds`` of the
+    zero-mean field up to each collocation point, and the removed flux.
     """
 
     span = float(np.sum(length))
-    mean = float(np.sum(wall_normal * length) / span)
+    flux = float(np.sum(wall_normal * length))
+    mean = flux / span
     compatible = np.asarray(wall_normal - mean, dtype=np.float64)
     cumulative = np.cumsum(compatible * length)
     increment = cumulative - 0.5 * compatible * length
-    return compatible, increment
+    return compatible, increment, flux
+
+
+def _wake_sheet_velocity(
+    collocation: np.ndarray,
+    wake_nodes: np.ndarray,
+    wake_sigma: np.ndarray,
+    beta: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Velocity of a prescribed wake source sheet at body collocation points.
+
+    ``wake_sigma`` is a source density, not a free vortex strength. The
+    complex source potential is not used here. Its branch cut is the
+    upstream extension of each wake panel, so it slices the airfoil and the
+    leading-edge cluster turns that jump into a non-physical vortex pair.
+    The velocity kernel is single-valued off the sheet. A Prandtl–Glauert
+    stretch is applied to the sheet in the same way as to the body.
+    """
+
+    nodes = np.array(wake_nodes, dtype=np.float64, copy=True)
+    sigma = np.asarray(wake_sigma, dtype=np.float64).reshape(-1)
+    if nodes.ndim != 2 or nodes.shape[1] != 2 or nodes.shape[0] != sigma.shape[0] + 1:
+        raise InvalidFlowConditionError("Wake sheet nodes must have shape (M+1, 2) for M source panels.")
+    if not np.all(np.isfinite(nodes)) or not np.all(np.isfinite(sigma)):
+        raise InvalidFlowConditionError("Wake sheet geometry and source strength must be finite.")
+    if beta != 1.0:
+        nodes[:, 0] *= beta
+    step = np.diff(nodes, axis=0)
+    length = np.linalg.norm(step, axis=1)
+    if np.any(length <= 0.0):
+        raise InvalidFlowConditionError("Wake sheet panel length must be positive.")
+    tangent = step / length[:, None]
+    source_u, source_v = unit_source_velocity(collocation, nodes, tangent, length)
+    return source_u @ sigma, source_v @ sigma
 
 
 def _tangential_matrix(tangent: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
@@ -202,12 +239,21 @@ def solve_2d(
     *,
     beta: float = 1.0,
     ibl: Optional[IBLStationMesh1D] = None,
+    wake_nodes: Optional[np.ndarray] = None,
+    wake_sigma: Optional[np.ndarray] = None,
 ) -> tuple[InviscidSolution, Optional[np.ndarray], Optional[np.ndarray]]:
     """Solve the 2D panel system on a copy of ``panel``.
 
     Returns the inviscid solution, plus exterior edge speeds on the upper and
     lower IBL stations when ``ibl`` is provided. Speeds are aligned with the
     original (unstretched) stations.
+
+    ``wake_nodes`` and ``wake_sigma`` are a prescribed source sheet. Its
+    normal velocity is subtracted from the body transpiration before the
+    zero-mean Dirichlet condition, and its tangential velocity is added to
+    the edge speed. The sheet strength is not an unknown. The complex
+    source potential is not placed on the right-hand side: that potential's
+    branch cut runs upstream through the section.
     """
 
     if panel_model not in ("vortex", "source_vortex"):
@@ -245,7 +291,19 @@ def solve_2d(
     # frozen leaves the Kutta circulation at the solid-wall value.
     _phi, psi = unit_vortex_potential(collocation, nodes, tangent, length)
     freestream_psi = collocation[:, 1] * freestream[0] - collocation[:, 0] * freestream[1]
-    wall_compatible, blowing_psi = _blowing_streamfunction(wall_normal, length)
+    if wake_nodes is None or wake_sigma is None or np.asarray(wake_sigma).size == 0:
+        wake_u = np.zeros(n_panels, dtype=np.float64)
+        wake_v = np.zeros(n_panels, dtype=np.float64)
+    else:
+        wake_u, wake_v = _wake_sheet_velocity(collocation, wake_nodes, wake_sigma, beta)
+    # The wake is outside the body, so its net flux through the closed
+    # contour is zero apart from quadrature. Subtracting it here lets the
+    # vortices cancel the wake's normal speed. The mean that remains is
+    # the body displacement flux, and the sheet carries that mass.
+    wake_normal = wake_u * normal[:, 0] + wake_v * normal[:, 1]
+    wall_compatible, blowing_psi, _removed_flux = _blowing_streamfunction(
+        wall_normal - wake_normal, length
+    )
 
     vortex_u, vortex_v = unit_vortex_velocity(collocation, nodes, tangent, length)
     tangent_gamma = _tangential_matrix(tangent, vortex_u, vortex_v)
@@ -268,7 +326,12 @@ def solve_2d(
     packed, condition = _vortex_dirichlet()
     gamma = packed[:n_panels]
     sigma = None
-    tangential_speed = tangent_gamma @ gamma + tangent @ freestream
+    tangential_speed = (
+        tangent_gamma @ gamma
+        + tangent @ freestream
+        + wake_u * tangent[:, 0]
+        + wake_v * tangent[:, 1]
+    )
     # The vortex sheet already carries the transpiration. Sources are only
     # the source-vortex model's residual correction, aimed at the same
     # zero-net blowing the Dirichlet problem used.
@@ -282,7 +345,8 @@ def solve_2d(
         normal_gamma[np.diag_indices(n_panels)] = 0.0
         # Source self-term is 1/2. The right-hand side is the normal
         # velocity the vortex sheet has not already matched.
-        source_rhs = -normal @ freestream + wall_compatible - normal_gamma @ gamma
+        wake_normal = wake_u * normal[:, 0] + wake_v * normal[:, 1]
+        source_rhs = -normal @ freestream + wall_compatible - normal_gamma @ gamma - wake_normal
         try:
             sigma, _source_condition = _solve_dense(normal_sigma, source_rhs)
         except SingularInfluenceMatrixError:
@@ -291,7 +355,11 @@ def solve_2d(
                 raise SingularInfluenceMatrixError("Source-vortex system is singular.") from None
         sigma = np.asarray(sigma, dtype=np.float64)
         tangential_speed = (
-            tangent_gamma @ gamma + tangent_sigma @ sigma + tangent @ freestream
+            tangent_gamma @ gamma
+            + tangent_sigma @ sigma
+            + tangent @ freestream
+            + wake_u * tangent[:, 0]
+            + wake_v * tangent[:, 1]
         )
 
     speed2 = tangential_speed * tangential_speed

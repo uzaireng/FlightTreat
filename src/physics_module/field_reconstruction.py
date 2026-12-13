@@ -8,10 +8,29 @@ import numpy as np
 
 from math_module.math_skeleton import BoundaryRegion, CartesianGrid2D, PanelMetrics2D
 
-from .influence_2d import panel_sheet_influence
+from .influence_2d import panel_sheet_influence, unit_source_velocity
 from .physics_skeleton import FlowField2D
 
 _BYTE_BUDGET = 64 * 1024 * 1024
+
+
+def _wake_farfield(
+    points: np.ndarray,
+    wake_nodes: np.ndarray,
+    wake_sigma: np.ndarray,
+    beta: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Source-sheet velocity. ``points`` are already in the stretched frame."""
+
+    nodes = np.array(wake_nodes, dtype=np.float64, copy=True)
+    if beta != 1.0:
+        nodes[:, 0] *= beta
+    step = np.diff(nodes, axis=0)
+    length = np.linalg.norm(step, axis=1)
+    tangent = step / np.maximum(length[:, None], 1.0e-14)
+    source_u, source_v = unit_source_velocity(points, nodes, tangent, length)
+    sigma = np.asarray(wake_sigma, dtype=np.float64)
+    return source_u @ sigma, source_v @ sigma
 
 
 def _row_block(n_panels: int) -> int:
@@ -89,8 +108,15 @@ def evaluate_farfield_with_freestream(
     *,
     beta: float = 1.0,
     sigma: Optional[np.ndarray] = None,
+    wake_nodes: Optional[np.ndarray] = None,
+    wake_sigma: Optional[np.ndarray] = None,
 ) -> FlowField2D:
-    """Farfield velocity including the unit freestream at ``alpha_rad``."""
+    """Farfield velocity including the unit freestream at ``alpha_rad``.
+
+    ``wake_sigma`` is the displacement source sheet. It is added in the same
+    stretched frame as the body. A point that lands on the sheet can be
+    singular; the farfield is a picture, not the force integration.
+    """
 
     nodes = np.asarray(panel["nodes"], dtype=np.float64)
     tangent = np.asarray(panel["tangent"], dtype=np.float64)
@@ -124,6 +150,10 @@ def evaluate_farfield_with_freestream(
         if sigma is not None:
             induced_u = induced_u + source_u @ sigma
             induced_v = induced_v + source_v @ sigma
+        if wake_nodes is not None and wake_sigma is not None and np.asarray(wake_sigma).size > 0:
+            wake_u, wake_v = _wake_farfield(sample, wake_nodes, wake_sigma, beta)
+            induced_u = induced_u + wake_u
+            induced_v = induced_v + wake_v
         u[start:stop] = induced_u + freestream[0]
         v[start:stop] = induced_v + freestream[1]
         # Uniform-flow potential and streamfunction, plus the vortex sheet.

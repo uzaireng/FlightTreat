@@ -1,10 +1,17 @@
 """Direct viscous wake behind a 2D section.
 
 The wake is the same equilibrium two-equation shear layer as the turbulent
-wall march, with the wall shear removed. It is not a source sheet, a solid
-base, or a displaced panel geometry. Those couplings were tried previously
-and did not improve lift without spoiling drag. This wake does not enter
+wall march, with the wall shear removed. Its momentum defect is a drag
+diagnostic. The same stations also define a source sheet that re-enters
 the panel system.
+
+That sheet is not a free vortex and it is not a displaced solid body.
+A vortex sheet cannot shed net mass, so the body Dirichlet condition keeps
+only the zero-mean transpiration. The removed flux ``∮ v_n ds`` is the
+trailing-edge displacement flux. The sheet emits that flux, spread over
+the one-chord march, plus the march's own change in ``Ue δ*``. The
+integral of the source density is fixed by those two fluxes. Nothing in
+the sheet is adjusted to a measured lift or drag.
 
 At the trailing edge the two wall layers and, when the edge is open, the
 stagnant base are joined so that two integrals are continuous:
@@ -14,8 +21,11 @@ stagnant base are joined so that two integrals are continuous:
 - momentum defect ``Ue² θ``. A stagnant base has ``u = 0``, so it does not
   contribute to θ.
 
-Downstream, θ and H march on the edge speed of the existing panel field,
-sampled on the freestream ray that leaves the trailing edge. The initial
+Downstream, θ and H march on the edge speed of the body panel field,
+sampled on the freestream ray that leaves the trailing edge. The sample
+does not include the source sheet's own centerline velocity: that
+self-field is singular, and a thin wake's edge speed is the outer field.
+The initial
 edge speed is the last resolved surface station, not the cosine cluster,
 because that cluster is where the panel speed falls after θ and H have
 already been frozen. One chord downstream, the Squire–Young formula
@@ -145,6 +155,101 @@ def _panel_edge_speed(
     if beta != 1.0:
         cp = cp / beta
     return np.sqrt(np.maximum(1.0 - cp, 0.0))
+
+
+def _empty_sheet(body_flux: float, growth_withheld: bool) -> dict[str, np.ndarray | float | bool]:
+    empty = np.zeros(0, dtype=np.float64)
+    nodes = np.zeros((0, 2), dtype=np.float64)
+    return {
+        "nodes": nodes,
+        "s": empty,
+        "sigma": empty,
+        "mass_flux": 0.0,
+        "body_flux": float(body_flux) if np.isfinite(body_flux) else 0.0,
+        "growth_flux": 0.0,
+        "growth_withheld": bool(growth_withheld),
+    }
+
+
+def displacement_wake_sheet(
+    origin: np.ndarray,
+    alpha_rad: float,
+    wake_s: np.ndarray,
+    wake_ue: np.ndarray,
+    wake_delta_star: np.ndarray,
+    body_flux: float,
+    *,
+    separated: bool = False,
+) -> dict[str, np.ndarray | float | bool]:
+    """Source sheet whose integral is the mass the body condition removed.
+
+    ``body_flux`` is ``∮ v_n ds`` after the transpiration limit, the flux
+    taken out of the vortex boundary condition. The marched wake carries
+    displacement flux ``q = Ue δ*``. With the body emitting no net mass,
+    the sheet has to emit ``body_flux`` and the subsequent change in ``q``:
+
+        F(s) = body_flux * (s / s_end) + (q(s) - q(0))
+        ∫ σ ds = F(s_end) = body_flux + q(s_end) - q(0)
+
+    The monopole is uniform along the march. That is the one-chord wake
+    already used for Squire–Young, not a length fitted to a polar. The
+    sheet geometry starts ``_SAMPLE_START_CHORDS`` downstream of the
+    trailing edge, the same offset the edge-speed sample uses, so the
+    first source panel is not sitting on the trailing-edge collocation.
+    The flux is unchanged. A separated or non-finite march does not
+    supply ``q(s) - q(0)``. The body flux is still placed, and
+    ``growth_withheld`` says so. Source density is not clipped.
+    """
+
+    flux = float(body_flux)
+    if not np.isfinite(flux):
+        return _empty_sheet(0.0, True)
+    stations = np.asarray(wake_s, dtype=np.float64).reshape(-1)
+    edge = np.asarray(wake_ue, dtype=np.float64).reshape(-1)
+    delta = np.asarray(wake_delta_star, dtype=np.float64).reshape(-1)
+    if stations.shape != edge.shape or stations.shape != delta.shape or stations.size < 2:
+        return _empty_sheet(flux, True)
+    if not np.all(np.isfinite(stations)) or float(stations[0]) != 0.0 or float(stations[-1]) <= 0.0:
+        return _empty_sheet(flux, True)
+    gaps = np.diff(stations)
+    if np.any(gaps <= 0.0):
+        return _empty_sheet(flux, True)
+
+    q = edge * delta
+    growth_ok = (
+        not separated
+        and np.all(np.isfinite(q))
+        and float(edge[0]) > 0.0
+        and float(edge[-1]) > 0.0
+    )
+    fraction = stations / float(stations[-1])
+    if growth_ok:
+        growth = q - float(q[0])
+        growth_flux = float(q[-1] - q[0])
+    else:
+        growth = np.zeros(stations.shape, dtype=np.float64)
+        growth_flux = 0.0
+    cumulative = flux * fraction + growth
+    sigma = np.diff(cumulative) / gaps
+    if not np.all(np.isfinite(sigma)):
+        return _empty_sheet(flux, True)
+
+    direction = np.array([np.cos(alpha_rad), np.sin(alpha_rad)], dtype=np.float64)
+    start = np.asarray(origin, dtype=np.float64).reshape(2)
+    # stations[-1] is the marched length (one chord). The offset is the
+    # same fraction of that length as the edge-speed sample's first point.
+    downstream = (_SAMPLE_START_CHORDS / _WAKE_CHORDS) * float(stations[-1])
+    nodes = start + (stations + downstream)[:, None] * direction
+    mass = float(np.sum(sigma * gaps))
+    return {
+        "nodes": np.ascontiguousarray(nodes, dtype=np.float64),
+        "s": np.ascontiguousarray(stations, dtype=np.float64),
+        "sigma": np.ascontiguousarray(sigma, dtype=np.float64),
+        "mass_flux": mass,
+        "body_flux": flux,
+        "growth_flux": growth_flux,
+        "growth_withheld": bool(not growth_ok),
+    }
 
 
 def _empty_wake() -> dict[str, np.ndarray | float | bool]:
